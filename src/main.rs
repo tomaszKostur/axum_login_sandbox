@@ -1,12 +1,8 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 use std::convert::Infallible;
 
 use axum::{
-    extract::Form,
-    http::StatusCode,
-    response::{Html, IntoResponse, Redirect},
-    routing::get,
-    Router,
+    Router, extract::{Form, State}, http::StatusCode, response::{Html, IntoResponse, Redirect}, routing::get,
 };
 
 use axum_login::{
@@ -18,6 +14,7 @@ use axum_login::{
 
 use serde::Deserialize;
 use thiserror::Error;
+use tokio::sync::{Mutex, RwLock};
 
 // ----------------------
 // USER
@@ -45,9 +42,11 @@ impl AuthUser for User {
 // BACKEND
 // ----------------------
 
+type AppState = Arc<RwLock<HashMap<i64, User>>>;
+
 #[derive(Clone, Default)]
 struct Backend {
-    users: HashMap<i64, User>,
+    users: AppState,
 }
 
 #[derive(Debug, Error)]
@@ -83,14 +82,18 @@ impl AuthnBackend for Backend {
         creds: Self::Credentials,
     ) -> Result<Option<Self::User>, Self::Error> {
         if &creds.password == "huehue" {
-            Ok(self.users.get(&creds.user_id).cloned())
+            let users = self.users.read().await;
+            let user = users.get(&creds.user_id);
+            Ok(user.cloned())
         } else {
             Ok(None)
         }
     }
 
     async fn get_user(&self, user_id: &UserId<Self>) -> Result<Option<Self::User>, Self::Error> {
-        Ok(self.users.get(user_id).cloned())
+        let users = self.users.read().await;
+        let user = users.get(user_id);
+        Ok(user.cloned())
     }
 }
 
@@ -157,7 +160,8 @@ async fn protected() -> &'static str {
     "Gotta be logged in to see me!"
 }
 
-async fn protected2() -> &'static str {
+
+async fn protected2(State(state): State<AppState>) -> &'static str {
     "another protected route"
 }
 
@@ -178,7 +182,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
 
-    let backend = Backend { users };
+    let state: AppState = Arc::new(RwLock::new(users));
+
+    let backend = Backend { users: state.clone() };
 
     // Session storage
     let session_store = MemoryStore::default();
@@ -202,7 +208,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/protected2", get(protected2))
         .route_layer(require_login_layer)
         .route("/login", get(login_page).post(login))
-        .layer(auth_layer);
+        .layer(auth_layer)
+        .with_state(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
 
@@ -227,15 +234,16 @@ mod tests {
                 pw_hash: b"test-hash".to_vec(),
             },
         );
+        let state: AppState = Arc::new(RwLock::new(users));
 
-        Backend { users }
+        Backend { users: state }
     }
 
     #[tokio::test]
     async fn test_login_success() {
         let backend = test_backend();
 
-        let credentials = Credentials { user_id: 1 };
+        let credentials = Credentials { user_id: 1, password: String::from("huehue") };
 
         let result = backend.authenticate(credentials).await.unwrap();
 
@@ -247,7 +255,7 @@ mod tests {
     async fn test_login_invalid_user() {
         let backend = test_backend();
 
-        let credentials = Credentials { user_id: 999 };
+        let credentials = Credentials { user_id: 999, password: String::from("huehue")  };
 
         let result = backend.authenticate(credentials).await.unwrap();
 
@@ -294,8 +302,9 @@ mod tests {
                 pw_hash: b"test-hash".to_vec(),
             },
         );
+        let state: AppState = Arc::new(RwLock::new(users));
 
-        let backend = Backend { users };
+        let backend = Backend { users:state };
 
         let session_store = MemoryStore::default();
 
@@ -397,7 +406,7 @@ mod tests {
             .method(Method::POST)
             .uri("/login")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from("user_id=1"))
+            .body(Body::from("user_id=1&password=huehue"))
             .unwrap();
 
         let login_response = app.clone().oneshot(login_request).await.unwrap();
